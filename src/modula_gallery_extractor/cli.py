@@ -163,9 +163,11 @@ def _choose_run_paths(*, output_dir: Path, base_slug: str) -> tuple[Path, Path]:
 
 
 def _fetch_html(*, url: str, timeout_seconds: float, user_agent: str) -> str:
+    # Some WP pages (and WAF/CDN setups) can take a very long time to stream HTML.
+    # `read=None` disables the per-read timeout while still keeping connect/pool/write bounded.
     timeout = httpx.Timeout(
         connect=timeout_seconds,
-        read=timeout_seconds,
+        read=None,
         write=timeout_seconds,
         pool=timeout_seconds,
     )
@@ -175,7 +177,18 @@ def _fetch_html(*, url: str, timeout_seconds: float, user_agent: str) -> str:
         "Accept-Language": "en-US,en;q=0.9,fr-CH;q=0.8,fr;q=0.7",
     }
     with httpx.Client(timeout=timeout, headers=headers, follow_redirects=True) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return resp.text
+        last_error: Exception | None = None
+        for attempt in range(4):
+            try:
+                resp = client.get(url)
+                resp.raise_for_status()
+                return resp.text
+            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                last_error = exc
+                _safe_print(f"Page fetch timed out, retrying ({attempt + 1}/4)...")
+            except httpx.HTTPError as exc:
+                last_error = exc
+                break
+
+        raise RuntimeError(f"Failed to fetch page HTML: {url} ({last_error})")
 
